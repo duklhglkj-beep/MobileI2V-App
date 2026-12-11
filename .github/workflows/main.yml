@@ -40,7 +40,7 @@ jobs:
             -storepass 123456 -keypass 123456 \
             -dname "CN=MobileI2V, OU=App, O=MobileI2V, L=Ibb, S=Ibb, C=YE"
 
-      - name: Build Signed APK
+      - name: Build Signed APK (No Trimming / No AOT)
         run: |
           CSPROJ="src/MobileI2VConsole-main/src/MobileI2VConsole/MobileI2VConsole.csproj"
 
@@ -54,6 +54,11 @@ jobs:
             -f net10.0-android \
             -c Release \
             -p:AndroidPackageFormat=apk \
+            -p:RuntimeIdentifiers=android-arm64 \
+            -p:PublishTrimmed=false \
+            -p:RunAOTCompilation=false \
+            -p:AndroidEnableProfiledAot=false \
+            -p:AndroidLinkMode=None \
             -p:AndroidSdkDirectory="$ANDROID_HOME" \
             -p:AcceptAndroidSDKLicenses=True \
             -p:AndroidKeyStore=true \
