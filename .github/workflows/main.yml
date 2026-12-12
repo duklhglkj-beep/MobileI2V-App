@@ -52,7 +52,9 @@ jobs:
                   opts.ExecutionMode = Microsoft.ML.OnnxRuntime.ExecutionMode.ORT_SEQUENTIAL;
                   opts.EnableCpuMemArena = false;
                   opts.EnableMemoryPattern = false;
-                  global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Created low-memory SessionOptions (threads=1, arena=false)");
+                  opts.GraphOptimizationLevel = Microsoft.ML.OnnxRuntime.GraphOptimizationLevel.ORT_ENABLE_BASIC;
+                  try { opts.AddSessionConfigEntry("session.disable_prepacking", "1"); } catch { }
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Created ultra-low-memory SessionOptions (no prepacking)");
                   return opts;
               }
           '''
@@ -91,6 +93,7 @@ jobs:
           {
               private static readonly object _lock = new();
               private static bool _hooked;
+              public static string? ReloadableDecoderKey;
 
               public static void InstallGlobalCrashHandlers()
               {
@@ -181,6 +184,13 @@ jobs:
 
                               if (!keep)
                               {
+                                  if (keyStr.Contains("vaed", StringComparison.OrdinalIgnoreCase) ||
+                                      keyStr.Contains("turbo", StringComparison.OrdinalIgnoreCase) ||
+                                      keyStr.Contains("decoder", StringComparison.OrdinalIgnoreCase))
+                                  {
+                                      ReloadableDecoderKey = keyStr;
+                                  }
+
                                   toRemove.Add(entry.Key!);
                                   if (entry.Value is IDisposable disp)
                                   {
@@ -213,6 +223,26 @@ jobs:
                   }
               }
 
+              private static string GetSysFreeRam()
+              {
+                  try
+                  {
+                      foreach (var l in File.ReadLines("/proc/meminfo"))
+                      {
+                          if (l.StartsWith("MemAvailable:", StringComparison.Ordinal))
+                          {
+                              var parts = l.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                              if (parts.Length >= 2 && long.TryParse(parts[1], out var kb))
+                              {
+                                  return $"{kb / 1024}MB";
+                              }
+                          }
+                      }
+                  }
+                  catch { }
+                  return "N/A";
+              }
+
               private static void AppendToFile(string path, string line)
               {
                   var dir = Path.GetDirectoryName(path);
@@ -234,7 +264,8 @@ jobs:
                   {
                       var stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
                       var memMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
-                      var line = $"[{stamp}] [{level}] [Mem:{memMb:F1}MB] {message}{Environment.NewLine}";
+                      var sysFree = GetSysFreeRam();
+                      var line = $"[{stamp}] [{level}] [Mem:{memMb:F1}MB|SysFree:{sysFree}] {message}{Environment.NewLine}";
 
                       lock (_lock)
                       {
@@ -370,6 +401,10 @@ jobs:
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
 
+          mgr_match = re.search(r'([\w.]+)\.LoadModelAsync\s*\(', code)
+          assert mgr_match, "Could not find LoadModelAsync receiver!"
+          model_mgr = mgr_match.group(1)
+
           text_emb_patch = '''if (session.InputMetadata != null && session.InputMetadata.TryGetValue("text_emb", out var textMeta))
                 {
                     var dims = textMeta.Dimensions;
@@ -410,19 +445,29 @@ jobs:
 
           code, n1 = re.subn(
               r'([ \t]*)(var\s+\w+\s*=\s*await\s+RunUnetDenoisingAsync\s*\()',
-              r'\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Preparing UNet: freeing previous sessions");\n\1global::MobileI2VConsole.Services.AppTraceLogger.TryFreeUnusedSessions(this, "unet", "turbo", "vaed");\n\1\2',
+              r'\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Preparing UNet: freeing ALL other sessions including decoder");\n\1global::MobileI2VConsole.Services.AppTraceLogger.TryFreeUnusedSessions(this, "unet");\n\1\2',
               code,
               count=1
           )
-          print(f"Hooked before RunUnetDenoisingAsync: {n1}")
+          assert n1 == 1, "Failed to hook before RunUnetDenoisingAsync"
 
+          reload_snippet = (
+              r'\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Preparing Turbo-VAED: freeing UNet session");\n'
+              r'\1global::MobileI2VConsole.Services.AppTraceLogger.TryFreeUnusedSessions(this);\n'
+              r'\1if (!string.IsNullOrEmpty(global::MobileI2VConsole.Services.AppTraceLogger.ReloadableDecoderKey))\n'
+              r'\1{\n'
+              r'\1    global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Reloading decoder: " + global::MobileI2VConsole.Services.AppTraceLogger.ReloadableDecoderKey);\n'
+              r'\1    await ' + model_mgr + r'.LoadModelAsync(global::MobileI2VConsole.Services.AppTraceLogger.ReloadableDecoderKey, ct);\n'
+              r'\1}\n'
+              r'\1\2'
+          )
           code, n2 = re.subn(
               r'([ \t]*)(var\s+\w+\s*=\s*await\s+RunTurboVaedDecodeAsync\s*\()',
-              r'\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Preparing Turbo-VAED: freeing UNet session");\n\1global::MobileI2VConsole.Services.AppTraceLogger.TryFreeUnusedSessions(this, "turbo", "vaed");\n\1\2',
+              reload_snippet,
               code,
               count=1
           )
-          print(f"Hooked before RunTurboVaedDecodeAsync: {n2}")
+          assert n2 == 1, "Failed to hook before RunTurboVaedDecodeAsync"
 
           code, n3 = re.subn(
               r'([ \t]*)(using\s+var\s+results\s*=\s*session\.Run\([^\n]+;)',
