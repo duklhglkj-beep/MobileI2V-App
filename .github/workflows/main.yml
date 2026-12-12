@@ -13,7 +13,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project and fix XAML issues
+      - name: Unzip project and fix XAML and Model Paths
         run: |
           mkdir -p src
           for z in *.zip; do unzip -o "$z" -d src; done
@@ -25,6 +25,24 @@ jobs:
           else
             find src/MobileI2VConsole-main/src/MobileI2VConsole -name "*.xaml" -exec sed -i 's/{StaticResource PageBackgroundColor}/#121212/g' {} +
           fi
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/ModelManagerService.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          target = 'var cachePath = Path.Combine(FileSystem.CacheDirectory, modelName);'
+          patch = '''var extModels = Path.Combine("/storage/emulated/0/Android/data/com.mobilei2v.console/files/models", modelName);
+                  if (File.Exists(extModels)) return extModels;
+                  var extFiles = Path.Combine("/storage/emulated/0/Android/data/com.mobilei2v.console/files", modelName);
+                  if (File.Exists(extFiles)) return extFiles;
+                  var cachePath = Path.Combine(FileSystem.CacheDirectory, modelName);'''
+
+          assert target in code, "Target line not found!"
+          code = code.replace(target, patch, 1)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
