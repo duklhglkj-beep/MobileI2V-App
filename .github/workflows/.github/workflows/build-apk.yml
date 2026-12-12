@@ -13,44 +13,259 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project and detect settings
-        id: detect
+      - name: Unzip project and apply fixes
         run: |
           mkdir -p src
           for z in *.zip; do unzip -o "$z" -d src; done
-          echo "=== Project Files ==="
-          find src -maxdepth 4
+          sed -i -E 's/[[:space:]]*IsLooping="[^"]*"//g' src/MobileI2VConsole-main/src/MobileI2VConsole/Views/ResultPage.xaml
 
-          CSPROJ=$(grep -rli "android" src --include="*.csproj" | head -n 1 || true)
-          if [ -z "$CSPROJ" ]; then
-            CSPROJ=$(find src -name "*.csproj" | head -n 1 || true)
+          COLORS_FILE="src/MobileI2VConsole-main/src/MobileI2VConsole/Resources/Styles/Colors.xaml"
+          if [ -f "$COLORS_FILE" ]; then
+            sed -i 's|</ResourceDictionary>|  <Color x:Key="PageBackgroundColor">#121212</Color>\n</ResourceDictionary>|' "$COLORS_FILE"
+          else
+            find src/MobileI2VConsole-main/src/MobileI2VConsole -name "*.xaml" -exec sed -i 's/{StaticResource PageBackgroundColor}/#121212/g' {} +
           fi
-          echo "Found csproj: $CSPROJ"
-          cat "$CSPROJ"
 
-          TFM=$(grep -oE 'net[0-9]+\.0-android[0-9.]*' "$CSPROJ" | head -n 1 || true)
-          if [ -z "$TFM" ]; then
-            TFM="net9.0-android"
-          fi
-          MAJOR=$(echo "$TFM" | sed -E 's/net([0-9]+)\.0.*/\1/')
-          if [ "$MAJOR" -ge 10 ]; then JAVA_VER="21"; else JAVA_VER="17"; fi
-          echo "Detected TFM: $TFM | .NET Major: $MAJOR | Java: $JAVA_VER"
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/ModelManagerService.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
 
-          echo "csproj=$CSPROJ" >> $GITHUB_OUTPUT
-          echo "tfm=$TFM" >> $GITHUB_OUTPUT
-          echo "dotnet_version=${MAJOR}.0.x" >> $GITHUB_OUTPUT
-          echo "java_version=$JAVA_VER" >> $GITHUB_OUTPUT
+          target = 'var cachePath = Path.Combine(FileSystem.CacheDirectory, modelName);'
+          patch = '''var extModels = Path.Combine("/storage/emulated/0/Android/data/com.mobilei2v.console/files/models", modelName);
+                  if (File.Exists(extModels)) return extModels;
+                  var extFiles = Path.Combine("/storage/emulated/0/Android/data/com.mobilei2v.console/files", modelName);
+                  if (File.Exists(extFiles)) return extFiles;
+                  var cachePath = Path.Combine(FileSystem.CacheDirectory, modelName);'''
 
-      - name: Setup Java
+          assert target in code, "Target line not found!"
+          code = code.replace(target, patch, 1)
+
+          session_opts_patch = '''var opts = new Microsoft.ML.OnnxRuntime.SessionOptions();
+                  opts.IntraOpNumThreads = 1;
+                  opts.InterOpNumThreads = 1;
+                  opts.ExecutionMode = Microsoft.ML.OnnxRuntime.ExecutionMode.ORT_SEQUENTIAL;
+                  opts.EnableCpuMemArena = false;
+                  opts.EnableMemoryPattern = false;'''
+
+          if "var opts = new SessionOptions();" in code:
+              code = code.replace("var opts = new SessionOptions();", session_opts_patch, 1)
+          elif "new SessionOptions()" in code:
+              code = code.replace("new SessionOptions()", session_opts_patch, 1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/AppTraceLogger.cs"
+          logger_code = '''using System;
+          using System.IO;
+          using Microsoft.Maui.Storage;
+
+          namespace MobileI2VConsole.Services;
+
+          public static class AppTraceLogger
+          {
+              private static readonly object _lock = new();
+              private static bool _hooked;
+
+              public static void InstallGlobalCrashHandlers()
+              {
+                  lock (_lock)
+                  {
+                      if (_hooked) return;
+                      _hooked = true;
+
+                      AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+                      {
+                          LogError("AppDomain.UnhandledException", args.ExceptionObject as Exception);
+                      };
+
+                      System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
+                      {
+                          LogError("TaskScheduler.UnobservedTaskException", args.Exception);
+                      };
+                  }
+              }
+
+              public static void LogStep(string message)
+              {
+                  WriteLine("STEP", message);
+              }
+
+              public static void LogError(string context, Exception? ex)
+              {
+                  var details = ex != null ? $"{context}: {ex}" : $"{context}: (null exception)";
+                  WriteLine("ERROR", details);
+              }
+
+              private static void WriteLine(string level, string message)
+              {
+                  try
+                  {
+                      var stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                      var memMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+                      var line = $"[{stamp}] [{level}] [Mem:{memMb:F1}MB] {message}{Environment.NewLine}";
+
+                      lock (_lock)
+                      {
+                          var dlDir = "/sdcard/Download";
+                          if (Directory.Exists(dlDir))
+                          {
+                              using var fs = new FileStream(Path.Combine(dlDir, "mobilei2v_trace.txt"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                              using var sw = new StreamWriter(fs);
+                              sw.Write(line);
+                              sw.Flush();
+                              fs.Flush(true);
+                          }
+
+                          var appFilesDir = "/storage/emulated/0/Android/data/com.mobilei2v.console/files";
+                          if (Directory.Exists(appFilesDir))
+                          {
+                              File.AppendAllText(Path.Combine(appFilesDir, "app_trace.log"), line);
+                          }
+
+                          var cacheDir = FileSystem.CacheDirectory;
+                          if (!string.IsNullOrEmpty(cacheDir) && Directory.Exists(cacheDir))
+                          {
+                              File.AppendAllText(Path.Combine(cacheDir, "app_trace.log"), line);
+                          }
+                      }
+                  }
+                  catch
+                  {
+                      // best-effort logging
+                  }
+              }
+          }
+          '''
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(logger_code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/App.xaml.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          if "AppTraceLogger.InstallGlobalCrashHandlers()" not in code:
+              target = "MainPage = new AppShell();"
+              if target in code:
+                  code = code.replace(target, "AppTraceLogger.InstallGlobalCrashHandlers();\n            AppTraceLogger.LogStep(\"App started\");\n            " + target, 1)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/InferenceOrchestrator.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          before_unet_patch = '''GC.Collect(2, GCCollectionMode.Forced, true);
+            GC.WaitForPendingFinalizers();
+            AppTraceLogger.LogStep("Before RunUnetDenoisingAsync (GC cleaned)");
+            float[] denoisedLatents;
+            try
+            {
+                denoisedLatents = await RunUnetDenoisingAsync('''
+
+          after_unet_call_patch = '''latent, textEmbeddings, request.DiffusionSteps, progress, ct);
+                AppTraceLogger.LogStep("After RunUnetDenoisingAsync");
+            }
+            catch (Exception ex)
+            {
+                AppTraceLogger.LogError("RunUnetDenoisingAsync", ex);
+                throw;
+            }'''
+
+          before_decode_patch = '''GC.Collect(2, GCCollectionMode.Forced, true);
+            GC.WaitForPendingFinalizers();
+            AppTraceLogger.LogStep("Before RunTurboVaedDecodeAsync (GC cleaned)");
+            float[][] frames;
+            try
+            {
+                frames = await RunTurboVaedDecodeAsync(denoisedLatents, progress, ct);
+                AppTraceLogger.LogStep("After RunTurboVaedDecodeAsync");
+            }
+            catch (Exception ex)
+            {
+                AppTraceLogger.LogError("RunTurboVaedDecodeAsync", ex);
+                throw;
+            }'''
+
+          text_emb_patch = '''if (session.InputMetadata != null && session.InputMetadata.TryGetValue("text_emb", out var textMeta))
+                {
+                    var dims = textMeta.Dimensions;
+                    int hiddenDim = (dims.Length == 3 && dims[2] > 0) ? dims[2] : (textEmbeddings.Length % 77 == 0 ? textEmbeddings.Length / 77 : 896);
+                    int seqLen = (dims.Length == 3 && dims[1] > 0) ? dims[1] : Math.Max(1, textEmbeddings.Length / hiddenDim);
+                    int needed = dims.Length == 3 ? seqLen * hiddenDim : textEmbeddings.Length;
+                    var textData = textEmbeddings;
+                    if (textData.Length != needed)
+                    {
+                        var resized = new float[needed];
+                        Array.Copy(textData, resized, Math.Min(textData.Length, needed));
+                        textData = resized;
+                    }
+                    var textShape = dims.Length == 3 ? new[] { 1, seqLen, hiddenDim } : new[] { 1, textData.Length };
+                    var list = new System.Collections.Generic.List<NamedOnnxValue>(inputs);
+                    list.Add(CreateNamedValueForFloatData(session, "text_emb", textData, textShape));
+                    inputs = list.ToArray();
+                }
+                AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} BEFORE session.Run");
+                Console.Error.WriteLine($"UNet Run {step + 1} inputs:");'''
+
+          after_unet_run = '''using var results = session.Run(inputs, new[] { "denoised_latent" });
+                AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} AFTER session.Run");'''
+
+          replacements = [
+              ('var halfData = new Half[data.Length];', 'var halfData = new Float16[data.Length];'),
+              ('halfData[i] = (Half)data[i];', 'halfData[i] = new Float16(BitConverter.HalfToUInt16Bits((Half)data[i]));'),
+              ('new DenseTensor<Half>(halfData, shape)', 'new DenseTensor<Float16>(halfData, shape)'),
+              ('var halfTensor = value.AsTensor<Half>();', 'var halfTensor = value.AsTensor<Float16>(); if (halfTensor == null) throw new InvalidCastException("Not Float16");'),
+              ('result[i] = (float)halfTensor.GetValue(i);', 'result[i] = halfTensor.GetValue(i).ToFloat();'),
+              ('Error during video generation: {ex.Message}', 'Error during video generation: {ex}'),
+              ('var denoisedLatents = await RunUnetDenoisingAsync(\n                latent, textEmbeddings, request.DiffusionSteps, progress, ct);', before_unet_patch + '\n                ' + after_unet_call_patch),
+              ('var frames = await RunTurboVaedDecodeAsync(denoisedLatents, progress, ct);', before_decode_patch),
+              ('Console.Error.WriteLine($"UNet Run {step + 1} inputs:");', text_emb_patch),
+              ('using var results = session.Run(inputs, new[] { "denoised_latent" });', after_unet_run),
+              ('catch (OnnxRuntimeException ex)\n        {\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }', 'catch (OnnxRuntimeException ex)\n        {\n            AppTraceLogger.LogError("OnnxRuntimeException", ex);\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }'),
+              ('catch (Exception ex)\n        {\n            // Log the exception', 'catch (Exception ex)\n        {\n            AppTraceLogger.LogError("GenerateVideoAsync", ex);\n            // Log the exception'),
+              ('progress?.Report(new GenerationProgress', 'AppTraceLogger.LogStep($"{stepName} ({overallProgress:P0}) frame {currentFrame}/{totalFrames}");\n        progress?.Report(new GenerationProgress'),
+          ]
+
+          for old, new in replacements:
+              assert old in code, f"Not found: {old}"
+              code = code.replace(old, new, 1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/ViewModels/HomeViewModel.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          old = "PromptText = template.Prompt;"
+          new = "if (template != null) PromptText = template.Prompt;"
+          assert old in code, "ApplyTemplate line not found!"
+          code = code.replace(old, new, 1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
+
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: ${{ steps.detect.outputs.java_version }}
+          java-version: '21'
 
-      - name: Setup .NET
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: ${{ steps.detect.outputs.dotnet_version }}
+          dotnet-version: '10.0.x'
 
       - name: Install MAUI Android Workload
         run: dotnet workload install maui-android
@@ -62,18 +277,25 @@ jobs:
             -storepass 123456 -keypass 123456 \
             -dname "CN=MobileI2V, OU=App, O=MobileI2V, L=Ibb, S=Ibb, C=YE"
 
-      - name: Build Signed APK
+      - name: Build Signed APK (No Trimming / No AOT)
         run: |
-          dotnet build "${{ steps.detect.outputs.csproj }}" \
+          CSPROJ="src/MobileI2VConsole-main/src/MobileI2VConsole/MobileI2VConsole.csproj"
+
+          dotnet build "$CSPROJ" \
             -t:InstallAndroidDependencies \
-            -f "${{ steps.detect.outputs.tfm }}" \
+            -f net10.0-android \
             -p:AndroidSdkDirectory="$ANDROID_HOME" \
             -p:AcceptAndroidSDKLicenses=True
 
-          dotnet publish "${{ steps.detect.outputs.csproj }}" \
-            -f "${{ steps.detect.outputs.tfm }}" \
+          dotnet publish "$CSPROJ" \
+            -f net10.0-android \
             -c Release \
             -p:AndroidPackageFormat=apk \
+            -p:RuntimeIdentifiers=android-arm64 \
+            -p:PublishTrimmed=false \
+            -p:RunAOTCompilation=false \
+            -p:AndroidEnableProfiledAot=false \
+            -p:AndroidLinkMode=None \
             -p:AndroidSdkDirectory="$ANDROID_HOME" \
             -p:AcceptAndroidSDKLicenses=True \
             -p:AndroidKeyStore=true \
@@ -83,20 +305,13 @@ jobs:
             -p:AndroidSigningStorePass=123456 \
             -o ./apk_output
 
-          find ./apk_output -name "*.apk" -ls
+          mkdir -p ./final_apk
+          find ./apk_output -name "*-Signed.apk" -exec cp -v {} ./final_apk/ \;
+          ls -lh ./final_apk/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MobileI2V-APK
-          path: apk_output/*-Signed.apk
-          if-no-files-found: warn
-
-      - name: Upload Fallback APKs
-        uses: actions/upload-artifact@v4
-        with:
-          name: MobileI2V-All-APKs
-          path: |
-            apk_output/*.apk
-            src/**/bin/**/*.apk
-          if-no-files-found: ignore
+          path: final_apk/*.apk
+          if-no-files-found: error
