@@ -27,6 +27,8 @@ jobs:
           fi
 
           python3 - << 'EOF'
+          import re
+
           path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/ModelManagerService.cs"
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
@@ -38,36 +40,37 @@ jobs:
                   if (File.Exists(extFiles)) return extFiles;
                   var cachePath = Path.Combine(FileSystem.CacheDirectory, modelName);'''
 
-          assert target in code, "Target line not found!"
+          assert target in code, "Target line not found in ModelManagerService.cs!"
           code = code.replace(target, patch, 1)
 
-          session_opts_patch = '''var opts = new Microsoft.ML.OnnxRuntime.SessionOptions();
+          helper_method = '''
+              private static Microsoft.ML.OnnxRuntime.SessionOptions CreateLowMemorySessionOptions()
+              {
+                  var opts = new Microsoft.ML.OnnxRuntime.SessionOptions();
                   opts.IntraOpNumThreads = 1;
                   opts.InterOpNumThreads = 1;
                   opts.ExecutionMode = Microsoft.ML.OnnxRuntime.ExecutionMode.ORT_SEQUENTIAL;
                   opts.EnableCpuMemArena = false;
-                  opts.EnableMemoryPattern = false;'''
-
-          if "var opts = new SessionOptions();" in code:
-              code = code.replace("var opts = new SessionOptions();", session_opts_patch, 1)
-          elif "new SessionOptions()" in code:
-              code = code.replace("new SessionOptions()", session_opts_patch, 1)
-
-          dispose_helper = '''
-              public static void ReleaseCachedSessions()
-              {
-                  try
-                  {
-                      AppTraceLogger.LogStep("Releasing cached ONNX sessions before heavy stage");
-                      GC.Collect(2, GCCollectionMode.Forced, true);
-                      GC.WaitForPendingFinalizers();
-                  }
-                  catch { }
+                  opts.EnableMemoryPattern = false;
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Created low-memory SessionOptions (threads=1, arena=false)");
+                  return opts;
               }
           '''
-          if "public static void ReleaseCachedSessions()" not in code and "}" in code:
-              idx = code.rfind("}")
-              code = code[:idx] + dispose_helper + "}\n"
+
+          if "CreateLowMemorySessionOptions()" not in code:
+              code = re.sub(
+                  r'(class\s+ModelManagerService\b[^{]*\{)',
+                  r'\1' + helper_method,
+                  code,
+                  count=1
+              )
+              code = code.replace("new SessionOptions()", "CreateLowMemorySessionOptions()")
+              code = code.replace("new Microsoft.ML.OnnxRuntime.SessionOptions()", "CreateLowMemorySessionOptions()")
+              code = code.replace(
+                  "var opts = CreateLowMemorySessionOptions();",
+                  "var opts = new Microsoft.ML.OnnxRuntime.SessionOptions();",
+                  1
+              )
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
@@ -76,7 +79,10 @@ jobs:
           python3 - << 'EOF'
           path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/AppTraceLogger.cs"
           logger_code = '''using System;
+          using System.Collections;
+          using System.Collections.Generic;
           using System.IO;
+          using System.Reflection;
           using Microsoft.Maui.Storage;
 
           namespace MobileI2VConsole.Services;
@@ -122,6 +128,89 @@ jobs:
               {
                   var details = ex != null ? $"{context}: {ex}" : $"{context}: (null exception)";
                   WriteLine("ERROR", details);
+              }
+
+              public static void TryFreeUnusedSessions(object? root, params string[] keepKeywords)
+              {
+                  if (root == null) return;
+                  try
+                  {
+                      var visited = new HashSet<object>();
+                      InspectAndFree(root, keepKeywords, visited, 0);
+                      GC.Collect(2, GCCollectionMode.Forced, true);
+                      GC.WaitForPendingFinalizers();
+                      GC.Collect(2, GCCollectionMode.Forced, true);
+                      LogStep("Memory cleanup completed");
+                  }
+                  catch (Exception ex)
+                  {
+                      LogError("TryFreeUnusedSessions", ex);
+                  }
+              }
+
+              private static void InspectAndFree(object obj, string[] keepKeywords, HashSet<object> visited, int depth)
+              {
+                  if (depth > 2 || !visited.Add(obj)) return;
+
+                  var flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                  foreach (var field in obj.GetType().GetFields(flags))
+                  {
+                      object? val;
+                      try { val = field.GetValue(obj); } catch { continue; }
+                      if (val == null) continue;
+
+                      if (val is IDictionary dict)
+                      {
+                          var toRemove = new List<object>();
+                          foreach (DictionaryEntry entry in dict)
+                          {
+                              if (entry.Value == null) continue;
+                              var typeName = entry.Value.GetType().Name;
+                              if (!typeName.Contains("InferenceSession", StringComparison.OrdinalIgnoreCase)) continue;
+
+                              var keyStr = entry.Key?.ToString() ?? "";
+                              bool keep = false;
+                              foreach (var kw in keepKeywords)
+                              {
+                                  if (keyStr.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                                  {
+                                      keep = true;
+                                      break;
+                                  }
+                              }
+
+                              if (!keep)
+                              {
+                                  toRemove.Add(entry.Key!);
+                                  if (entry.Value is IDisposable disp)
+                                  {
+                                      try
+                                      {
+                                          disp.Dispose();
+                                          LogStep($"Disposed cached session: {keyStr}");
+                                      }
+                                      catch (Exception ex)
+                                      {
+                                          LogError($"Dispose session {keyStr}", ex);
+                                      }
+                                  }
+                              }
+                          }
+
+                          foreach (var k in toRemove)
+                          {
+                              try { dict.Remove(k); } catch { }
+                          }
+                      }
+                      else
+                      {
+                          var ns = val.GetType().Namespace ?? "";
+                          if (ns.StartsWith("MobileI2VConsole", StringComparison.Ordinal))
+                          {
+                              InspectAndFree(val, keepKeywords, visited, depth + 1);
+                          }
+                      }
+                  }
               }
 
               private static void AppendToFile(string path, string line)
@@ -186,6 +275,8 @@ jobs:
           EOF
 
           python3 - << 'EOF'
+          import re
+
           path = "src/MobileI2VConsole-main/src/MobileI2VConsole/App.xaml.cs"
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
@@ -193,30 +284,34 @@ jobs:
           if "AppTraceLogger.InstallGlobalCrashHandlers()" not in code:
               target = "MainPage = new AppShell();"
               if target in code:
-                  code = code.replace(target, "AppTraceLogger.InstallGlobalCrashHandlers();\n            AppTraceLogger.LogEvent(\"App\", \"Constructor started\");\n            " + target, 1)
+                  code = code.replace(
+                      target,
+                      'global::MobileI2VConsole.Services.AppTraceLogger.InstallGlobalCrashHandlers();\n            global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("App", "Constructor started");\n            ' + target,
+                      1
+                  )
 
-          lifecycle_hook = '''        protected override void OnStart()
-          {
-              base.OnStart();
-              AppTraceLogger.LogEvent("App", "OnStart");
-          }
+          lifecycle_hook = '''
+              protected override void OnStart()
+              {
+                  base.OnStart();
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("App", "OnStart");
+              }
 
-          protected override void OnSleep()
-          {
-              base.OnSleep();
-              AppTraceLogger.LogEvent("App", "OnSleep");
-          }
+              protected override void OnSleep()
+              {
+                  base.OnSleep();
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("App", "OnSleep");
+              }
 
-          protected override void OnResume()
-          {
-              base.OnResume();
-              AppTraceLogger.LogEvent("App", "OnResume");
-          }
-      }'''
+              protected override void OnResume()
+              {
+                  base.OnResume();
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("App", "OnResume");
+              }
+          '''
 
-          if "protected override void OnStart()" not in code and code.rstrip().endswith("}"):
-              idx = code.rstrip().rfind("}")
-              code = code.rstrip()[:idx] + lifecycle_hook + "\n"
+          if "protected override void OnStart()" not in code:
+              code = re.sub(r'(class\s+App\b[^{]*\{)', r'\1' + lifecycle_hook, code, count=1)
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
@@ -224,26 +319,27 @@ jobs:
 
           python3 - << 'EOF'
           import glob
+          import re
 
           for page_path in glob.glob("src/MobileI2VConsole-main/src/MobileI2VConsole/Views/*.xaml.cs"):
               with open(page_path, "r", encoding="utf-8") as f:
                   pcode = f.read()
               page_name = page_path.split("/")[-1].replace(".xaml.cs", "")
-              if "AppTraceLogger.LogEvent" not in pcode and "protected override void OnAppearing()" not in pcode and "}" in pcode:
-                  idx = pcode.rfind("}")
-                  hook = f'''        protected override void OnAppearing()
-          {{
-              base.OnAppearing();
-              AppTraceLogger.LogEvent("{page_name}", "OnAppearing");
-          }}
+              if "AppTraceLogger.LogEvent" not in pcode and "OnAppearing()" not in pcode and "OnDisappearing()" not in pcode:
+                  hook = f'''
+              protected override void OnAppearing()
+              {{
+                  base.OnAppearing();
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("{page_name}", "OnAppearing");
+              }}
 
-          protected override void OnDisappearing()
-          {{
-              base.OnDisappearing();
-              AppTraceLogger.LogEvent("{page_name}", "OnDisappearing");
-          }}
-      }}'''
-                  pcode = pcode[:idx] + hook + "\n"
+              protected override void OnDisappearing()
+              {{
+                  base.OnDisappearing();
+                  global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("{page_name}", "OnDisappearing");
+              }}
+          '''
+                  pcode = re.sub(r'(class\s+\w+\b[^{]*\{)', r'\1' + hook, pcode, count=1)
                   with open(page_path, "w", encoding="utf-8") as f:
                       f.write(pcode)
           EOF
@@ -254,12 +350,12 @@ jobs:
               code = f.read()
 
           old = "PromptText = template.Prompt;"
-          new = "if (template != null) { PromptText = template.Prompt; AppTraceLogger.LogEvent(\"HomeViewModel\", $\"Applied template: {template.Name}\"); }"
+          new = 'if (template != null) { PromptText = template.Prompt; global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("HomeViewModel", $"Applied template: {template.Name}"); }'
           assert old in code, "ApplyTemplate line not found!"
           code = code.replace(old, new, 1)
 
           gen_target = "var serialized = JsonSerializer.Serialize(request);"
-          gen_patch = "AppTraceLogger.LogEvent(\"HomeViewModel\", $\"Generate clicked | W={request.Width} H={request.Height} Frames={request.FrameCount} Steps={request.DiffusionSteps}\");\n        " + gen_target
+          gen_patch = gen_target + '\n        global::MobileI2VConsole.Services.AppTraceLogger.LogEvent("HomeViewModel", "Generate clicked: " + serialized);'
           if gen_target in code:
               code = code.replace(gen_target, gen_patch, 1)
 
@@ -268,49 +364,11 @@ jobs:
           EOF
 
           python3 - << 'EOF'
+          import re
+
           path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/InferenceOrchestrator.cs"
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
-
-          before_unet_patch = '''ModelManagerService.ReleaseCachedSessions();
-            GC.Collect(2, GCCollectionMode.Forced, true);
-            GC.WaitForPendingFinalizers();
-            int safeSteps = Math.Min(Math.Max(1, request.DiffusionSteps), 2);
-            AppTraceLogger.LogStep($"Before RunUnetDenoisingAsync (steps={safeSteps}, GC cleaned)");
-            float[] denoisedLatents;
-            try
-            {
-                denoisedLatents = await RunUnetDenoisingAsync('''
-
-          after_unet_call_patch = '''latent, textEmbeddings, safeSteps, progress, ct);
-                latent = Array.Empty<float>();
-                textEmbeddings = Array.Empty<float>();
-                GC.Collect(2, GCCollectionMode.Forced, true);
-                AppTraceLogger.LogStep("After RunUnetDenoisingAsync (inputs cleared)");
-            }
-            catch (Exception ex)
-            {
-                AppTraceLogger.LogError("RunUnetDenoisingAsync", ex);
-                throw;
-            }'''
-
-          before_decode_patch = '''ModelManagerService.ReleaseCachedSessions();
-            GC.Collect(2, GCCollectionMode.Forced, true);
-            GC.WaitForPendingFinalizers();
-            AppTraceLogger.LogStep("Before RunTurboVaedDecodeAsync (GC cleaned)");
-            float[][] frames;
-            try
-            {
-                frames = await RunTurboVaedDecodeAsync(denoisedLatents, progress, ct);
-                denoisedLatents = Array.Empty<float>();
-                GC.Collect(2, GCCollectionMode.Forced, true);
-                AppTraceLogger.LogStep("After RunTurboVaedDecodeAsync (latents cleared)");
-            }
-            catch (Exception ex)
-            {
-                AppTraceLogger.LogError("RunTurboVaedDecodeAsync", ex);
-                throw;
-            }'''
 
           text_emb_patch = '''if (session.InputMetadata != null && session.InputMetadata.TryGetValue("text_emb", out var textMeta))
                 {
@@ -330,11 +388,8 @@ jobs:
                     list.Add(CreateNamedValueForFloatData(session, "text_emb", textData, textShape));
                     inputs = list.ToArray();
                 }
-                AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} BEFORE session.Run");
+                global::MobileI2VConsole.Services.AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} BEFORE session.Run");
                 Console.Error.WriteLine($"UNet Run {step + 1} inputs:");'''
-
-          after_unet_run = '''using var results = session.Run(inputs, new[] { "denoised_latent" });
-                AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} AFTER session.Run");'''
 
           replacements = [
               ('var halfData = new Half[data.Length];', 'var halfData = new Float16[data.Length];'),
@@ -343,21 +398,38 @@ jobs:
               ('var halfTensor = value.AsTensor<Half>();', 'var halfTensor = value.AsTensor<Float16>(); if (halfTensor == null) throw new InvalidCastException("Not Float16");'),
               ('result[i] = (float)halfTensor.GetValue(i);', 'result[i] = halfTensor.GetValue(i).ToFloat();'),
               ('Error during video generation: {ex.Message}', 'Error during video generation: {ex}'),
-              ('var denoisedLatents = await RunUnetDenoisingAsync(\n                latent, textEmbeddings, request.DiffusionSteps, progress, ct);', before_unet_patch + '\n                ' + after_unet_call_patch),
-              ('var frames = await RunTurboVaedDecodeAsync(denoisedLatents, progress, ct);', before_decode_patch),
               ('Console.Error.WriteLine($"UNet Run {step + 1} inputs:");', text_emb_patch),
-              ('using var results = session.Run(inputs, new[] { "denoised_latent" });', after_unet_run),
-              ('catch (OnnxRuntimeException ex)\n        {\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }', 'catch (OnnxRuntimeException ex)\n        {\n            AppTraceLogger.LogError("OnnxRuntimeException", ex);\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }'),
-              ('catch (Exception ex)\n        {\n            // Log the exception', 'catch (Exception ex)\n        {\n            AppTraceLogger.LogError("GenerateVideoAsync", ex);\n            // Log the exception'),
-              ('progress?.Report(new GenerationProgress', 'AppTraceLogger.LogStep($"{stepName} ({overallProgress:P0}) frame {currentFrame}/{totalFrames}");\n        progress?.Report(new GenerationProgress'),
+              ('catch (OnnxRuntimeException ex)\n        {\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }', 'catch (OnnxRuntimeException ex)\n        {\n            global::MobileI2VConsole.Services.AppTraceLogger.LogError("OnnxRuntimeException", ex);\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }'),
+              ('catch (Exception ex)\n        {\n            // Log the exception', 'catch (Exception ex)\n        {\n            global::MobileI2VConsole.Services.AppTraceLogger.LogError("GenerateVideoAsync", ex);\n            // Log the exception'),
+              ('progress?.Report(new GenerationProgress', 'global::MobileI2VConsole.Services.AppTraceLogger.LogStep($"{stepName} ({overallProgress:P0}) frame {currentFrame}/{totalFrames}");\n        progress?.Report(new GenerationProgress'),
           ]
 
           for old, new in replacements:
               assert old in code, f"Not found: {old}"
               code = code.replace(old, new, 1)
 
-          if "ConvertToRgbaFramesAsync(" in code:
-              code = code.replace("var rgbaFrames = await ConvertToRgbaFramesAsync(", 'AppTraceLogger.LogStep("Before ConvertToRgbaFramesAsync");\n            var rgbaFrames = await ConvertToRgbaFramesAsync(', 1)
+          code, n1 = re.subn(
+              r'([ \t]*)(var\s+\w+\s*=\s*await\s+RunUnetDenoisingAsync\s*\()',
+              r'\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Preparing UNet: freeing previous sessions");\n\1global::MobileI2VConsole.Services.AppTraceLogger.TryFreeUnusedSessions(this, "unet", "turbo", "vaed");\n\1\2',
+              code,
+              count=1
+          )
+          print(f"Hooked before RunUnetDenoisingAsync: {n1}")
+
+          code, n2 = re.subn(
+              r'([ \t]*)(var\s+\w+\s*=\s*await\s+RunTurboVaedDecodeAsync\s*\()',
+              r'\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("Preparing Turbo-VAED: freeing UNet session");\n\1global::MobileI2VConsole.Services.AppTraceLogger.TryFreeUnusedSessions(this, "turbo", "vaed");\n\1\2',
+              code,
+              count=1
+          )
+          print(f"Hooked before RunTurboVaedDecodeAsync: {n2}")
+
+          code, n3 = re.subn(
+              r'([ \t]*)(using\s+var\s+results\s*=\s*session\.Run\([^\n]+;)',
+              r'\1\2\n\1global::MobileI2VConsole.Services.AppTraceLogger.LogStep("session.Run completed");',
+              code
+          )
+          print(f"Hooked after session.Run: {n3}")
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
