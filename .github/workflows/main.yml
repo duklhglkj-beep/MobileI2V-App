@@ -13,7 +13,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project and fix XAML, Model Paths, and Float16
+      - name: Unzip project and apply fixes
         run: |
           mkdir -p src
           for z in *.zip; do unzip -o "$z" -d src; done
@@ -45,9 +45,125 @@ jobs:
           EOF
 
           python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/AppTraceLogger.cs"
+          logger_code = '''using System;
+          using System.IO;
+          using Microsoft.Maui.Storage;
+
+          namespace MobileI2VConsole.Services;
+
+          public static class AppTraceLogger
+          {
+              private static readonly object _lock = new();
+              private static bool _hooked;
+
+              public static void InstallGlobalCrashHandlers()
+              {
+                  lock (_lock)
+                  {
+                      if (_hooked) return;
+                      _hooked = true;
+
+                      AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+                      {
+                          LogError("AppDomain.UnhandledException", args.ExceptionObject as Exception);
+                      };
+
+                      System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
+                      {
+                          LogError("TaskScheduler.UnobservedTaskException", args.Exception);
+                      };
+                  }
+              }
+
+              public static void LogStep(string message)
+              {
+                  WriteLine("STEP", message);
+              }
+
+              public static void LogError(string context, Exception? ex)
+              {
+                  var details = ex != null ? $"{context}: {ex}" : $"{context}: (null exception)";
+                  WriteLine("ERROR", details);
+              }
+
+              private static void WriteLine(string level, string message)
+              {
+                  try
+                  {
+                      var stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                      var line = $"[{stamp}] [{level}] {message}{Environment.NewLine}";
+
+                      lock (_lock)
+                      {
+                          var appFilesDir = "/storage/emulated/0/Android/data/com.mobilei2v.console/files";
+                          if (Directory.Exists(appFilesDir))
+                          {
+                              File.AppendAllText(Path.Combine(appFilesDir, "app_trace.log"), line);
+                          }
+
+                          var cacheDir = FileSystem.CacheDirectory;
+                          if (!string.IsNullOrEmpty(cacheDir) && Directory.Exists(cacheDir))
+                          {
+                              File.AppendAllText(Path.Combine(cacheDir, "app_trace.log"), line);
+                          }
+
+                          var dlDir = "/sdcard/Download";
+                          if (Directory.Exists(dlDir))
+                          {
+                              File.AppendAllText(Path.Combine(dlDir, "mobilei2v_trace.txt"), line);
+                          }
+                      }
+                  }
+                  catch
+                  {
+                      // best-effort logging
+                  }
+              }
+          }
+          '''
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(logger_code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/App.xaml.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          if "AppTraceLogger.InstallGlobalCrashHandlers()" not in code:
+              target = "MainPage = new AppShell();"
+              if target in code:
+                  code = code.replace(target, "AppTraceLogger.InstallGlobalCrashHandlers();\n            AppTraceLogger.LogStep(\"App started\");\n            " + target, 1)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(code)
+          EOF
+
+          python3 - << 'EOF'
           path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/InferenceOrchestrator.cs"
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
+
+          text_emb_patch = '''if (session.InputMetadata != null && session.InputMetadata.TryGetValue("text_emb", out var textMeta))
+                {
+                    var dims = textMeta.Dimensions;
+                    int hiddenDim = (dims.Length == 3 && dims[2] > 0) ? dims[2] : (textEmbeddings.Length % 77 == 0 ? textEmbeddings.Length / 77 : 896);
+                    int seqLen = (dims.Length == 3 && dims[1] > 0) ? dims[1] : Math.Max(1, textEmbeddings.Length / hiddenDim);
+                    int needed = dims.Length == 3 ? seqLen * hiddenDim : textEmbeddings.Length;
+                    var textData = textEmbeddings;
+                    if (textData.Length != needed)
+                    {
+                        var resized = new float[needed];
+                        Array.Copy(textData, resized, Math.Min(textData.Length, needed));
+                        textData = resized;
+                    }
+                    var textShape = dims.Length == 3 ? new[] { 1, seqLen, hiddenDim } : new[] { 1, textData.Length };
+                    var list = new System.Collections.Generic.List<NamedOnnxValue>(inputs);
+                    list.Add(CreateNamedValueForFloatData(session, "text_emb", textData, textShape));
+                    inputs = list.ToArray();
+                }
+                AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} running");
+                Console.Error.WriteLine($"UNet Run {step + 1} inputs:");'''
 
           replacements = [
               ('var halfData = new Half[data.Length];', 'var halfData = new Float16[data.Length];'),
@@ -56,11 +172,29 @@ jobs:
               ('var halfTensor = value.AsTensor<Half>();', 'var halfTensor = value.AsTensor<Float16>(); if (halfTensor == null) throw new InvalidCastException("Not Float16");'),
               ('result[i] = (float)halfTensor.GetValue(i);', 'result[i] = halfTensor.GetValue(i).ToFloat();'),
               ('Error during video generation: {ex.Message}', 'Error during video generation: {ex}'),
+              ('Console.Error.WriteLine($"UNet Run {step + 1} inputs:");', text_emb_patch),
+              ('catch (OnnxRuntimeException ex)', 'catch (OnnxRuntimeException ex)\n        {\n            AppTraceLogger.LogError("OnnxRuntimeException", ex);'),
+              ('catch (Exception ex)\n        {\n            // Log the exception', 'catch (Exception ex)\n        {\n            AppTraceLogger.LogError("GenerateVideoAsync", ex);\n            // Log the exception'),
+              ('progress?.Report(new GenerationProgress', 'AppTraceLogger.LogStep($"{stepName} ({overallProgress:P0}) frame {currentFrame}/{totalFrames}");\n        progress?.Report(new GenerationProgress'),
           ]
 
           for old, new in replacements:
               assert old in code, f"Not found: {old}"
               code = code.replace(old, new, 1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/ViewModels/HomeViewModel.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          old = "PromptText = template.Prompt;"
+          new = "if (template != null) PromptText = template.Prompt;"
+          assert old in code, "ApplyTemplate line not found!"
+          code = code.replace(old, new, 1)
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
