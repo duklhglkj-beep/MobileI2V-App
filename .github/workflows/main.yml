@@ -27,6 +27,38 @@ jobs:
           fi
 
           python3 - << 'EOF'
+          import glob, re
+
+          root = "src/MobileI2VConsole-main/src/MobileI2VConsole"
+          files = glob.glob(f"{root}/**/*.cs", recursive=True) + glob.glob(f"{root}/**/*.xaml", recursive=True)
+          total_changes = 0
+
+          patterns = [
+              (r'(\w*Width\b[^\n=]*=\s*|\bWidth\s*:\s*)1280\b', r'\g<1>512'),
+              (r'(\w*Height\b[^\n=]*=\s*|\bHeight\s*:\s*)720\b', r'\g<1>288'),
+              (r'(\w*FrameCount\b[^\n=]*=\s*|\bFrameCount\s*:\s*)17\b', r'\g<1>5'),
+              (r'(\w*Fps\b[^\n=]*=\s*|\bFps\s*:\s*)17\b', r'\g<1>5'),
+              (r'\b1280\s*,\s*720\b', '512, 288'),
+              (r'1280x720', '512x288'),
+          ]
+
+          for fpath in files:
+              with open(fpath, "r", encoding="utf-8") as f:
+                  text = f.read()
+              new_text = text
+              for pat, rep in patterns:
+                  new_text, n = re.subn(pat, rep, new_text, flags=re.IGNORECASE)
+                  total_changes += n
+              if new_text != text:
+                  print(f"Patched resolution/frames in: {fpath}")
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write(new_text)
+
+          assert total_changes > 0, "Could not find 1280/720/17 settings to patch!"
+          print(f"Total resolution/frame replacements: {total_changes}")
+          EOF
+
+          python3 - << 'EOF'
           import re
 
           path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/ModelManagerService.cs"
@@ -423,7 +455,8 @@ jobs:
                     list.Add(CreateNamedValueForFloatData(session, "text_emb", textData, textShape));
                     inputs = list.ToArray();
                 }
-                global::MobileI2VConsole.Services.AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} BEFORE session.Run");
+                var unetDims = string.Join(", ", System.Linq.Enumerable.Select(inputs, v => v.Name + ":" + (v.Value is Microsoft.ML.OnnxRuntime.Tensors.DenseTensor<Float16> t16 ? string.Join("x", t16.Dimensions.ToArray()) : v.Value is Microsoft.ML.OnnxRuntime.Tensors.DenseTensor<float> t32 ? string.Join("x", t32.Dimensions.ToArray()) : v.Value is Microsoft.ML.OnnxRuntime.Tensors.DenseTensor<long> t64 ? string.Join("x", t64.Dimensions.ToArray()) : "?")));
+                global::MobileI2VConsole.Services.AppTraceLogger.LogStep($"UNet step {step + 1}/{actualSteps} BEFORE session.Run [{unetDims}]");
                 Console.Error.WriteLine($"UNet Run {step + 1} inputs:");'''
 
           replacements = [
