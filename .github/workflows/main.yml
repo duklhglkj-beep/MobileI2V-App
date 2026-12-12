@@ -13,7 +13,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project and fix XAML and Model Paths
+      - name: Unzip project and fix XAML, Model Paths, and Float16
         run: |
           mkdir -p src
           for z in *.zip; do unzip -o "$z" -d src; done
@@ -40,6 +40,28 @@ jobs:
 
           assert target in code, "Target line not found!"
           code = code.replace(target, patch, 1)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
+
+          python3 - << 'EOF'
+          path = "src/MobileI2VConsole-main/src/MobileI2VConsole/Services/InferenceOrchestrator.cs"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          replacements = [
+              ('var halfData = new Half[data.Length];', 'var halfData = new Float16[data.Length];'),
+              ('halfData[i] = (Half)data[i];', 'halfData[i] = new Float16(BitConverter.HalfToUInt16Bits((Half)data[i]));'),
+              ('new DenseTensor<Half>(halfData, shape)', 'new DenseTensor<Float16>(halfData, shape)'),
+              ('var halfTensor = value.AsTensor<Half>();', 'var halfTensor = value.AsTensor<Float16>(); if (halfTensor == null) throw new InvalidCastException("Not Float16");'),
+              ('result[i] = (float)halfTensor.GetValue(i);', 'result[i] = halfTensor.GetValue(i).ToFloat();'),
+              ('Error during video generation: {ex.Message}', 'Error during video generation: {ex}'),
+          ]
+
+          for old, new in replacements:
+              assert old in code, f"Not found: {old}"
+              code = code.replace(old, new, 1)
+
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
           EOF
@@ -94,7 +116,7 @@ jobs:
             -o ./apk_output
 
           mkdir -p ./final_apk
-          find ./apk_output src -name "*.apk" -exec cp -v {} ./final_apk/ \;
+          find ./apk_output -name "*-Signed.apk" -exec cp -v {} ./final_apk/ \;
           ls -lh ./final_apk/
 
       - name: Upload APK Artifact
