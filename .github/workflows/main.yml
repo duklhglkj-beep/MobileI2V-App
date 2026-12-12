@@ -173,7 +173,7 @@ jobs:
               ('result[i] = (float)halfTensor.GetValue(i);', 'result[i] = halfTensor.GetValue(i).ToFloat();'),
               ('Error during video generation: {ex.Message}', 'Error during video generation: {ex}'),
               ('Console.Error.WriteLine($"UNet Run {step + 1} inputs:");', text_emb_patch),
-              ('catch (OnnxRuntimeException ex)', 'catch (OnnxRuntimeException ex)\n        {\n            AppTraceLogger.LogError("OnnxRuntimeException", ex);'),
+              ('catch (OnnxRuntimeException ex)\n        {\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }', 'catch (OnnxRuntimeException ex)\n        {\n            AppTraceLogger.LogError("OnnxRuntimeException", ex);\n            Console.Error.WriteLine($"Model file corrupted during inference: {ex.Message}. Clear your app cache and re-download models.");\n            throw;\n        }'),
               ('catch (Exception ex)\n        {\n            // Log the exception', 'catch (Exception ex)\n        {\n            AppTraceLogger.LogError("GenerateVideoAsync", ex);\n            // Log the exception'),
               ('progress?.Report(new GenerationProgress', 'AppTraceLogger.LogStep($"{stepName} ({overallProgress:P0}) frame {currentFrame}/{totalFrames}");\n        progress?.Report(new GenerationProgress'),
           ]
